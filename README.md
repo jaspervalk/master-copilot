@@ -1,232 +1,147 @@
 # Master Copilot
 
-Een lokale RAG-copilot over je eigen studiemateriaal. Je legt boeken, slides,
-opgavenbladen en je eigen uitwerkingen in een mapstructuur; het systeem
-indexeert ze en beantwoordt vragen met een vindplaats die je kunt naslaan —
-"Bishop §5.3", "week 4, slide 12".
+English · [Nederlands](README.nl.md)
 
-Gebouwd voor een master Data Science, als werktuig eerst.
+A local RAG application over your own course material. You put textbooks, slides,
+assignments and notes in a folder structure. It answers questions with a source
+you can look up ("Bishop §5.3", "week 4, slide 12"), and turns the same material
+into practice questions and mock exams.
 
-## Zelf gebruiken
+I built it for my own MSc in Data Science and study with it. The interface, the
+code comments and the design documents are in Dutch.
 
-De repo bevat alleen de app. Je materiaal, je database en je sleutels staan er
-niet in en komen er ook niet in (`.gitignore`): `corpus/*`, `data/`, `.env`.
+## The rule behind it
 
-1. Python 3.11 en Node 18 of nieuwer; installeer zoals onder [Draaien](#draaien).
-2. `cp .env.example .env` en zet je `OPENAI_API_KEY` erin. Zonder sleutel draait
-   alles, maar op een hash-embedder met extractieve antwoorden.
-3. Maak per vak een map `corpus/<vak>/` met een `course.yml`; het voorbeeld en de
-   regels staan in [corpus/README.md](corpus/README.md). Zet er
-   `study.assessment` in, één zin over hoe het vak getoetst wordt: daarop
-   schrijven de generators hun oefenvragen en voorbeelden.
-4. Leg je materiaal in de mappen (`books/`, `slides/week-03/`, …) of upload het
-   op `/corpus`, en draai `sync` (zie hieronder).
-5. Optioneel: Canvas voor de agenda (zie [Agenda en Canvas](#agenda-en-canvas)),
-   en een bijschrift rechts in de kop met `NEXT_PUBLIC_APP_SUBTITLE` in
-   `apps/web/.env.local`.
+**The model proposes, code decides.** A study tool that is confidently wrong
+teaches you the wrong thing, so generated content has to pass a check that is not
+another prompt:
 
-De vakken waarmee de app gebouwd is (FDS, SSO, AFCS) komen in commentaar en
-tests terug als voorbeeld; de code zelf hangt van geen enkel vak af.
-`eval/cases.yml` is de evalset van die vakken: vervang hem door vragen over je
-eigen boeken.
+| What the model produces | What decides whether it counts |
+|---|---|
+| A NumPy or pandas question | The reference answer is executed, and your answer is compared by value, not by text |
+| A hypothesis test with a worked solution | The result is computed in Python, and that number has to appear in the solution |
+| "What does this code print?" | The snippet runs twice, and the real output is the answer key |
+| An exam question | It must rest on a literal quote from the course material |
+| A grade for an open answer | A point only counts if it cites a passage that is literally in your answer |
+| A figure | It is matplotlib code that has to run; if it doesn't draw, it is dropped |
 
-## Wat fase 1 doet
+## How it works
 
-- Corpus uit een mapstructuur: vak, soort en week volgen uit het pad.
-- Upload via de browser, die het bestand ín die mapstructuur zet.
-- PDF en PPTX, met een chunkstrategie per documentsoort:
-  - boeken en papers: vensters van ~425 woorden met hiërarchische sectiepaden
-    (`5 Neural Networks › 5.3 Error Backpropagation`);
-  - slides: één slide is één chunk;
-  - opgaven en uitwerkingen: geknipt op `Exercise N` / `Opgave N`.
-- Hybride retrieval: dense (Qdrant) en BM25, samengevoegd met RRF. Beide takken
-  kennen dezelfde filters, dus een vakfilter schakelt de BM25-tak niet uit.
-- Gesprekken met vervolgvragen: een vraag als "en waarom werkt dat?" wordt eerst
-  herschreven tot een zelfstandige zoekvraag.
-- Antwoorden met inline verwijzingen, citaties naar de brontekst en een
-  vertrouwensindicatie die uit het bewijs volgt, niet uit wat het model over
-  zichzelf zegt.
-- Elke vraag wordt gelogd — dat wordt later de eval-dataset.
-
-## Fase 2: huiswerkcoach
-
-- `exercises/week-NN/` voor oefenopgaven die je niet inlevert, naast
-  `assignments/week-NN/` voor beoordeelde opdrachten.
-- Deadlines in `course.yml` (`assignments: [{week, deadline}]`) sluiten een
-  opdracht na de datum, ook zonder inzending — bij groepswerk levert een
-  teamgenoot in.
-- Uitwerkingen (`solutions/`, `submissions/`) van een week met een open
-  beoordeelde opdracht komen in geen enkel antwoord terug; altijd, in beide
-  retrievaltakken.
-- Coachmodus in de chat: kies een opdracht, en het model geeft hints met
-  vindplaats in plaats van het antwoord. Bij oefenopgaven geeft *Laat de
-  uitwerking zien* alsnog de volledige uitwerking.
-- `eval/cases.yml` kent `must_not_mention` en `coach`, zodat lekkage van het
-  eindantwoord meetbaar is met `eval --answers`.
-
-## Wat fase 1 niet doet
-
-Geen notebooks of losse code (exporteer uitwerkingen als PDF), geen URL-ingest
-van webboeken, geen OCR voor gescande pagina's, geen eval-dashboard, geen
-huiswerk-coach of tentamentrainer, geen multi-user of authenticatie.
-
-## Mapstructuur
-
-```
-corpus/<vak>/{books,papers,slides,assignments,submissions,solutions,notes}/[week-NN/]
+```mermaid
+flowchart LR
+  A[PDF, PPTX, Markdown,<br/>notebooks] --> B[Parse and chunk<br/>per document type]
+  B --> C[(Qdrant<br/>dense)]
+  B --> D[(BM25<br/>sparse)]
+  Q[Question] --> R[Rewrite follow-up<br/>to standalone query]
+  R --> C
+  R --> D
+  C --> F[Rank fusion]
+  D --> F
+  F --> G[Answer with<br/>citations]
+  B --> P[Practice cards and<br/>mock exams]
 ```
 
-Zie [corpus/README.md](corpus/README.md) voor de regels. Kort: het pad is de
-enige bron van metadata, en een onbekende mapnaam levert een foutmelding op in
-plaats van een stille aanname.
+- **Chunking per document type.** Books and papers get windows of about 425 words
+  with their section path (`5 Neural Networks › 5.3 Error Backpropagation`). One
+  slide is one chunk. Assignments are split per exercise.
+- **Hybrid retrieval.** Dense search and BM25 each fetch 30 candidates, merged with
+  reciprocal rank fusion. Both apply the same filters, so filtering on a course
+  doesn't switch off the keyword half.
+- **Confidence from evidence.** The model rates its own answer, and the retrieved
+  evidence gets a separate rating. You see the lower of the two.
+- **No spoilers.** While a graded assignment is open, solutions and submissions for
+  that week are filtered out of both retrieval branches. This is always on. Coach
+  mode gives hints with a source instead of the answer.
 
-## Draaien
+## What you can do with it
+
+| Page | What it does |
+|---|---|
+| `/` | Chat over your material, with streaming answers and a source panel |
+| `/weken` | One summary per week: main ideas, formulas, worked examples |
+| `/oefenen` | A practice round that fits the time you have, with your earlier mistakes first |
+| `/tentamen` | What the next exam is worth per topic and how you score on it, based on past exams you add |
+| `/agenda` | Deadlines, quizzes and new files from Canvas, read-only |
+| `/bronnen` | Why the practice method works, with the studies behind it |
+| `/corpus` | Upload and manage your material |
+
+Cards come back after 1, 3, 7, 16 and 35 days, but never later than a fifth of the
+time left until your exam.
+
+## Evaluation
+
+`eval/cases.yml` holds questions with the pages where the answer is. Those pages
+come from the book's table of contents, not from what retrieval happened to
+return. The harness reports hit@k and MRR per course, compares two runs, and lists
+which questions got worse:
+
+```bash
+PYTHONPATH=apps/api python -m app.cli eval
+PYTHONPATH=apps/api python -m app.cli eval --compare data/eval/runs/<previous>.json
+```
+
+With `--answers` it also checks whether the coach gives away the solution to an
+open assignment. The included cases belong to my own courses; replace them with
+questions about your own books.
+
+## Run it
+
+You need Python 3.11 and Node 18 or newer.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r apps/api/requirements.txt
+cp .env.example .env                                   # add your OPENAI_API_KEY
 
-# Backend (vanuit de repo-root, zodat .env gevonden wordt)
-uvicorn app.main:app --reload --app-dir apps/api          # http://localhost:8000
+# API, from the repository root so .env is found
+uvicorn app.main:app --reload --app-dir apps/api       # http://localhost:8000
 
-# Frontend
-cd apps/web && npm install && npm run dev                  # http://localhost:3000
+# Web app, in a second terminal
+cd apps/web && npm install && npm run dev              # http://localhost:3000
 ```
 
-Materiaal indexeren:
+Create a folder `corpus/<course>/` with a `course.yml`, add your files and index
+them. Stop the API first, because the embedded vector database allows one process
+at a time:
 
 ```bash
+PYTHONPATH=apps/api python -m app.cli sync --dry-run   # look first
 PYTHONPATH=apps/api python -m app.cli sync
-PYTHONPATH=apps/api python -m app.cli sync --dry-run       # eerst kijken
-PYTHONPATH=apps/api python -m app.cli sync --course <vak>
 ```
 
-`sync` is idempotent: twee keer draaien verandert niets. Bestanden worden op
-sha256 vergeleken, verdwenen bestanden worden opgeruimd.
+The folder rules are in [corpus/README.md](corpus/README.md) (Dutch), and all
+settings are in [.env.example](.env.example). Canvas and phone notifications are
+optional; the [Dutch README](README.nl.md) explains how to set them up.
 
-## Oefenen en studeren
-
-`/oefenen` begint met "Vandaag": kies hoeveel tijd je hebt en er staat een
-ronde klaar uit je eigen stof. Wat je vorige keer miste gaat voorop, een deel
-blijft gereserveerd voor nieuwe stof, en geen twee kaarten over dezelfde toets
-staan achter elkaar — dat laatste is precies wat een schriftelijk tentamen van
-je vraagt. De herhaalafstand krimpt mee met de dagen tot je tentamen.
-
-Daaronder staat per week hoeveel stof er is, hoeveel je ervan beheerst, en
-welke onderwerpen uit `course.yml` nog geen kaart hebben, met een knop om die
-te maken. Bij elk onderwerp kan een uitgewerkt voorbeeld staan: één situatie
-met getallen, stappen met formules, en een figuur die door matplotlib is
-getekend — wat niet tekent, komt er niet in.
-
-`/bronnen` legt uit waarom het oefenen zo werkt, met de studies erbij, en
-koppelt gratis uitleg (StatQuest, Seeing Theory, OpenIntro, ISLR) aan de
-onderwerpen van je weken. Die lijst staat in `resources/library.yml`.
-
-## Agenda en Canvas
-
-`/agenda` toont alle deadlines, quizzen en tentamens van je vakken op één
-plek, met je eigen taken ertussen, en linkt door naar de coach, de
-oefententamens en de weken. De gegevens komen uit Canvas, alleen lezend:
-
-1. Maak in Canvas een access token aan (Account → Settings → New access token)
-   en geef hem een vervaldatum.
-2. Zet `CANVAS_BASE_URL` en `CANVAS_ACCESS_TOKEN` in `.env`.
-3. Zet `canvas_id` in de `course.yml` van elk vak (het getal uit
-   `canvas.uva.nl/courses/<id>`), en eventueel `exams:`.
-
-De pagina ververst zelf als de gegevens ouder zijn dan een half uur. Vanaf de
-commandoregel:
-
-```bash
-PYTHONPATH=apps/api python -m app.cli canvas-sync --dry-run   # tellen, niets schrijven
-PYTHONPATH=apps/api python -m app.cli canvas-sync
-```
-
-Onder elk vak staat wat er nieuw op Canvas staat — bestanden en pagina's — met
-een voorgestelde plek in het corpus. *Haal op* downloadt en indexeert het;
-zonder zeker voorstel kies je zelf soort en week. Een opdracht zonder pdf (FDS)
-kan als tekst het corpus in, zodat de coach de opgave kent. Canvas past
-`course.yml` nooit aan: waar de deadlines verschillen, zegt de agenda dat.
-
-### Deadlines op je telefoon
-
-`notify` haalt Canvas op en stuurt één bericht met wat er de komende drie
-dagen af moet, via [ntfy](https://ntfy.sh) (gratis app, geen account): opdrachten,
-quizzen, tentamens en je eigen taken met een datum, geen colleges. Lukt Canvas
-niet, dan gaat de laatste momentopname uit; lukt versturen niet, dan probeert hij
-het nog twee keer en eindigt hij met exitcode 1. Installeer de app, abonneer op
-een lange willekeurige topicnaam en zet die als `NTFY_TOPIC` in `.env`: wie de
-naam kent, leest mee.
-
-```bash
-PYTHONPATH=apps/api python -m app.cli notify --dry-run   # bericht tonen, niets sturen
-PYTHONPATH=apps/api python -m app.cli notify --days 3
-```
-
-Dagelijks draaien op een Mac: een launchd-job met `StartCalendarInterval`
-(08:00) en `WorkingDirectory` op de repo-root; slaapt de Mac, dan draait hij bij
-het wakker worden.
+Your material, database and keys stay out of git. With an API key, text from your
+material is sent to OpenAI for embeddings and answers. Without one, the app runs on
+a local hash embedder and extractive answers: enough to test the pipeline, not to
+study with.
 
 ## Tests
 
 ```bash
-pytest                                                     # 1077 tests
-cd apps/web && npx tsc --noEmit && npx next build
+pytest                                                 # 1,077 tests
+cd apps/web && npm test && npx tsc --noEmit
 ```
 
-## Eval
+## Known limits
 
-```bash
-PYTHONPATH=apps/api python -m app.cli eval --api http://localhost:8000
-PYTHONPATH=apps/api python -m app.cli eval --compare data/eval/runs/<vorige>.json
-```
+- One user, no login. It is meant to run on your own machine.
+- Generated code runs in a separate process with a timeout. That stops endless
+  loops, but it is not a security sandbox.
+- No OCR: pages without a text layer can't be searched.
+- The score below which the app says it has too little evidence is a fixed number.
+  As a corpus grows, off-topic questions can end up above it.
 
-De evalset staat in `eval/cases.yml`; zie `eval/README.md` voor de regels.
-Zonder draaiende app werkt `eval` ook in-process (laat `--api` weg).
+## Stack
 
-## Omgevingsvariabelen
+Python, FastAPI, SQLAlchemy, SQLite, Qdrant (embedded), `rank_bm25`, the OpenAI API,
+Next.js 15, React 19, TypeScript, Tailwind.
 
-Zie `.env.example`. De belangrijkste:
+Design documents per feature are in [docs/ontwerp/](docs/ontwerp) (Dutch).
 
-| Variabele | Betekenis |
-|---|---|
-| `OPENAI_API_KEY` | Zet echte embeddings en het antwoordmodel aan. Zonder sleutel draait alles op een lokale hash-embedder plus een extractief antwoord — bruikbaar om de pijplijn te testen, niet om echt mee te studeren. |
-| `OPENAI_ANSWER_MODEL` | Standaard `gpt-4.1-mini`. |
-| `OPENAI_EMBEDDING_MODEL` | Standaard `text-embedding-3-large` (1024 dims). |
-| `QDRANT_URL` | Leeg = embedded Qdrant in `data/qdrant/`. |
-| `DATABASE_URL` | Standaard SQLite in `data/app.db`. |
-| `CANVAS_BASE_URL` | Bijvoorbeeld `https://canvas.uva.nl`. Samen met het token nodig voor de agenda. |
-| `CANVAS_ACCESS_TOKEN` | Je persoonlijke Canvas-token. De app leest alleen; zonder token werkt de agenda op eigen taken en `course.yml`. |
-| `NTFY_TOPIC` | De topicnaam voor deadlines op je telefoon (`notify`). Wie hem kent, leest mee; leeg = geen meldingen. |
+## License
 
-## Opbouw
-
-```
-apps/api/app/
-  services/path_metadata.py   pad ⇄ metadata
-  services/parsing/           pdf, pptx en markdown achter één ingang
-  services/chunking/          prose | slides | assignments + dispatcher
-  services/corpus_sync.py     scan, diff, indexeren, opruimen
-  services/documents.py       atomaire ingestpijplijn
-  services/hybrid_index.py    filterbewuste BM25 + RRF
-  services/retrieval.py       dense | hybrid
-  services/answering.py       gestructureerd antwoord, twee stijlen
-  services/answer_stream.py   SSE-statemachine
-  services/conversations.py   gesprekken + herschrijven van vervolgvragen
-  services/canvas/            Canvas-client, momentopname, agenda, materiaal
-  services/study/             beheersing, dekking per week, de ronde van nu,
-                              voorbeelden met figuren, externe bronnen
-apps/web/
-  app/agenda/page.tsx         deadlines, tentamens, nieuw materiaal
-  app/oefenen/page.tsx        de ronde van vandaag, dekking per week
-  app/bronnen/page.tsx        de methode met bronnen, uitleg per onderwerp
-  app/page.tsx                chat
-  app/corpus/page.tsx         corpusbeheer
-```
-
-De ontwerpen per fase staan in `docs/ontwerp/`.
-
-## Licentie
-
-MIT, zie [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
